@@ -11,7 +11,11 @@ const require = createRequire(import.meta.url)
 const exec = promisify(execCb)
 
 // 1. Setup CLI
-program.option('--first').option('-t, --separator <char>')
+program
+    .option('--first')
+    .option('-t, --separator <char>')
+    .option('--boot-switchboard')
+    .option('--headless')
 program.parse(process.argv)
 const options = program.opts()
 
@@ -117,34 +121,31 @@ const init = async () => {
     global.window = global as any
     ;(global as any).PIVOTS = (global as any).PIVOTS || {}
 
-    const identity = getRootIdentity()
-    const existingPackages = getExistingPackages()
-
-    // Determine target separator: explicit CLI option or default domain target for this repository
-    const defaultTarget = existingPackages.find((p) => {
-        const repoDomain = identity.name
-            .replace(/^series-/, '')
-            .replace(/-/g, '')
-        return (
-            p.name.toLowerCase() === repoDomain.toLowerCase() ||
-            p.name.endsWith(`.${repoDomain.toLowerCase()}`) ||
-            p.name.split('.')[1]?.toLowerCase() === repoDomain.toLowerCase() ||
-            p.globalKey.toLowerCase() === repoDomain.toLowerCase()
-        )
-    })
-
-    const idx =
-        options.separator ||
-        (defaultTarget
-            ? defaultTarget.name.split('.')[1] || defaultTarget.name
-            : undefined)
+    const idx = options.separator
     if (idx) console.log(`   Targeting: ${idx}`)
 
     const libPath = path.resolve(import.meta.dirname, './dist/995.library')
+    const existingPackages = getExistingPackages()
 
     try {
         const LIBRARY = require(path.join(libPath, 'hunt'))
         global.LIBRARY = LIBRARY
+        ;(globalThis as any).LIBRARY = LIBRARY
+
+        // Task 5.2: Thin delegation to 00.library.unit BOOT_SWITCHBOARD when requested
+        // Keeps apps/995.library/995.library/** untouched while allowing unified boot.
+        try {
+            const BOOT_ACTION = '[Library action] Boot Switchboard'
+            if (process.argv.includes('--boot-switchboard') || process.argv.includes('--headless')) {
+                await LIBRARY.hunt(BOOT_ACTION, {
+                    startDir: process.cwd(),
+                    headless: process.argv.includes('--headless'),
+                })
+                if (process.argv.includes('--headless')) return
+            }
+        } catch {
+            // Fall through to legacy schema-driven runner on boot harness absence
+        }
 
         const LIBRARY_ACTION = require(
             path.join(libPath, '00.library.unit/library.action'),
@@ -157,6 +158,7 @@ const init = async () => {
             idx: idx,
         })
 
+        const identity = getRootIdentity()
         const CONSOLE_ACTION_LIBRARY = require(
             path.join(libPath, '83.console.unit/console.action'),
         )
@@ -282,6 +284,21 @@ const init = async () => {
                     idx: 'cns00',
                     src: `:: [WARN] Skipping pivot [${pkg.name}]: ${err.message}`,
                 })
+            }
+        }
+
+        // Discover & mount sibling fleet pivots across $FLEET_ROOT only when running in sovereign 995.library
+        const activeRepoName = path.basename(
+            path.resolve(import.meta.dirname, '../..'),
+        )
+        if (activeRepoName === '995.library') {
+            try {
+                await LIBRARY.hunt('[Library action] Discover Fleet Pivots', {
+                    startDir: import.meta.dirname,
+                    registerMenus: true,
+                })
+            } catch {
+                // Fail-closed: continue with local pivots if fleet discovery encounters an error
             }
         }
 
