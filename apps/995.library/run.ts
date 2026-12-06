@@ -114,6 +114,140 @@ const getRootIdentity = () => {
     }
 }
 
+const HUD_CONSOLE = 'cns01'
+const DEFAULT_QUOTA_CEILING_BYTES = 4294967296
+const BYTES_PER_GB = 1024 ** 3
+
+const formatStorageHudLines = (
+    usedBytes: number,
+    ceilingBytes: number = DEFAULT_QUOTA_CEILING_BYTES,
+): string[] => {
+    const safeCeiling =
+        Number.isFinite(ceilingBytes) && ceilingBytes > 0
+            ? ceilingBytes
+            : DEFAULT_QUOTA_CEILING_BYTES
+    const safeBytes = Math.max(0, Number.isFinite(usedBytes) ? usedBytes : 0)
+    const usedGb = safeBytes / BYTES_PER_GB
+    const leftBytes = Math.max(0, safeCeiling - safeBytes)
+    const leftGb = leftBytes / BYTES_PER_GB
+    const usedPct = Math.min(100, Math.max(0, (safeBytes / safeCeiling) * 100))
+    const leftPct = Math.max(0, 100 - usedPct)
+    const ceilingGb = Math.round(safeCeiling / BYTES_PER_GB)
+
+    return [
+        'STORAGE STATUS',
+        `Used: ${usedGb.toFixed(2)} GB (${usedPct.toFixed(2)}% of ${ceilingGb} GB)`,
+        `Left: ${leftGb.toFixed(2)} GB (${leftPct.toFixed(2)}% free)`,
+    ]
+}
+
+const findSweeperAction = (pkgDistPath: string): string | null => {
+    try {
+        const entries = fs.readdirSync(pkgDistPath, { withFileTypes: true })
+        for (const entry of entries) {
+            if (!entry.isDirectory() || !entry.name.startsWith('00.')) continue
+            const unitDir = path.join(pkgDistPath, entry.name)
+            const files = fs.readdirSync(unitDir)
+            for (const file of files) {
+                if (!file.endsWith('.action.js') && !file.endsWith('.action.ts')) {
+                    continue
+                }
+                const mod = require(path.join(unitDir, file))
+                if (typeof mod?.SWEEP_STORAGE_QUOTAS === 'string') {
+                    return mod.SWEEP_STORAGE_QUOTAS
+                }
+            }
+        }
+    } catch {
+        // Ignore packages without a 00.*.unit action module
+    }
+    return null
+}
+
+const resolvePkgDistPath = (pkg: PackageTerminalMetadata): string => {
+    const sharedDist = path.resolve(
+        import.meta.dirname,
+        `../../packages/dist/${pkg.name}`,
+    )
+    if (fs.existsSync(sharedDist)) return sharedDist
+    const localDist = path.resolve(
+        import.meta.dirname,
+        `../../packages/${pkg.name}/dist`,
+    )
+    if (fs.existsSync(localDist)) return localDist
+    return pkg.targetDir
+}
+
+const mountRootStorageHud = async (
+    LIBRARY: any,
+    CONSOLE_ACTION_LIBRARY: any,
+    existingPackages: PackageTerminalMetadata[],
+    repoRoot: string,
+) => {
+    try {
+        const gridBit = await LIBRARY.hunt('[Grid action] Update Grid', {
+            x: 0,
+            y: 0,
+            xSpan: 4,
+            ySpan: 4,
+        })
+        await LIBRARY.hunt('[Write action] Write Console', {
+            idx: HUD_CONSOLE,
+            src: '',
+            dat: { net: gridBit?.grdBit?.dat, src: 'alligator0' },
+        })
+
+        let usedBytes = 0
+        let ceilingBytes = DEFAULT_QUOTA_CEILING_BYTES
+
+        for (const candidate of existingPackages) {
+            const pivot = (global as any).PIVOTS?.[candidate.name]
+            if (!pivot?.hunt) continue
+            const sweeperAction = findSweeperAction(resolvePkgDistPath(candidate))
+            if (!sweeperAction) continue
+            try {
+                const res: any = await Promise.race([
+                    pivot.hunt(sweeperAction, { src: repoRoot }),
+                    new Promise((resolve) => setTimeout(() => resolve(null), 2000)),
+                ])
+                const rep = res?.asbBit?.dat
+                if (rep && typeof rep.totalVaultBytes === 'number') {
+                    usedBytes = rep.totalVaultBytes
+                    if (
+                        typeof rep.quotaCeilingBytes === 'number' &&
+                        rep.quotaCeilingBytes > 0
+                    ) {
+                        ceilingBytes = rep.quotaCeilingBytes
+                    }
+                    break
+                }
+            } catch {
+                // Pivot sweeper failed; continue checking others
+            }
+        }
+
+        const lines = formatStorageHudLines(usedBytes, ceilingBytes)
+        const cnsBit = await LIBRARY.hunt(CONSOLE_ACTION_LIBRARY.READ_CONSOLE, {
+            idx: HUD_CONSOLE,
+        })
+        const logWidget = cnsBit?.cnsBit?.dat?.bit
+        if (logWidget && Array.isArray(logWidget.logLines)) {
+            logWidget.logLines = lines
+            logWidget.setItems(logWidget.logLines)
+            if (logWidget.screen) logWidget.screen.render()
+        } else {
+            for (const line of lines) {
+                await LIBRARY.hunt(CONSOLE_ACTION_LIBRARY.UPDATE_CONSOLE, {
+                    idx: HUD_CONSOLE,
+                    src: line,
+                })
+            }
+        }
+    } catch {
+        // Non-fatal: root menu remains functional if HUD fails to mount
+    }
+}
+
 // 2. Post-Build Initialization Logic
 const init = async () => {
     console.log('>> [INIT] Bootstrapping Terminal Orchestrator...')
@@ -269,6 +403,12 @@ const init = async () => {
                                 },
                             )
                         })
+                        await mountRootStorageHud(
+                            LIBRARY,
+                            CONSOLE_ACTION_LIBRARY,
+                            existingPackages,
+                            path.resolve(import.meta.dirname, '../..'),
+                        )
                         await LIBRARY.hunt(MENU_ACTION_LIBRARY.OPEN_MENU, {
                             src: '',
                         })
@@ -310,6 +450,14 @@ const init = async () => {
             idx: 'cns00',
             src: ':: [KEYS] UP/DOWN or J/K: Navigate | ENTER: Select',
         })
+
+        const repoRoot = path.resolve(import.meta.dirname, '../..')
+        await mountRootStorageHud(
+            LIBRARY,
+            CONSOLE_ACTION_LIBRARY,
+            existingPackages,
+            repoRoot,
+        )
 
         // Direct target dispatch if specified via -t / --separator (excluding default 'library')
         if (idx && idx.toLowerCase() !== 'library') {

@@ -38,6 +38,32 @@ const PRINT_MENU = '[Render action] Print Menu'
 
 const HUD_CONSOLE = 'cns01'
 const QUOTA_CEILING_BYTES = 4294967296
+const BYTES_PER_GB = 1024 ** 3
+
+export const formatHudLines = (hud: {
+    health?: string
+    bytes: number
+    pct?: string
+}): string[] => {
+    const safeBytes = Math.max(0, Number.isFinite(hud.bytes) ? hud.bytes : 0)
+    const usedGb = safeBytes / BYTES_PER_GB
+    const leftBytes = Math.max(0, QUOTA_CEILING_BYTES - safeBytes)
+    const leftGb = leftBytes / BYTES_PER_GB
+
+    const parsedPct = hud.pct != null ? Number(hud.pct) : NaN
+    const rawUsedPct = Number.isFinite(parsedPct)
+        ? parsedPct
+        : (safeBytes / QUOTA_CEILING_BYTES) * 100
+    const usedPct = Math.min(100, Math.max(0, rawUsedPct))
+    const leftPct = Math.max(0, 100 - usedPct)
+    const ceilingGb = Math.round(QUOTA_CEILING_BYTES / BYTES_PER_GB)
+
+    return [
+        'AUDIO STATUS',
+        `Used: ${usedGb.toFixed(2)} GB (${usedPct.toFixed(2)}% of ${ceilingGb} GB)`,
+        `Left: ${leftGb.toFixed(2)} GB (${leftPct.toFixed(2)}% free)`,
+    ]
+}
 
 export const bridgeConsole = async (
     cpy: MenuModel,
@@ -60,18 +86,25 @@ export const bridgeConsole = async (
     return cpy
 }
 
+const READ_CONSOLE = '[Read action] Read Console'
+
 const renderHud = async (hud: {
     health: string
     bytes: number
     pct: string
 }) => {
     try {
-        const lines = [
-            'VAULT STATUS',
-            `Health: [${hud.health}]`,
-            `Bytes: ${hud.bytes} / ${QUOTA_CEILING_BYTES}`,
-            `Used: ${hud.pct}% of 4 GB`,
-        ]
+        const lines = formatHudLines(hud)
+        const cnsBit = await global.LIBRARY.hunt(READ_CONSOLE, {
+            idx: HUD_CONSOLE,
+        })
+        const logWidget = cnsBit?.cnsBit?.dat?.bit
+        if (logWidget && Array.isArray(logWidget.logLines)) {
+            logWidget.logLines = lines
+            logWidget.setItems(logWidget.logLines)
+            if (logWidget.screen) logWidget.screen.render()
+            return
+        }
         for (const line of lines) {
             await global.LIBRARY.hunt(UPDATE_CONSOLE, {
                 idx: HUD_CONSOLE,
@@ -121,7 +154,21 @@ export const initMenu = async (cpy: MenuModel, bal: MenuBit, ste: State) => {
         src: '',
         dat: { net: bit.grdBit.dat, src: 'alligator0' },
     })
-    await renderHud({ health: 'UNINITIALIZED', bytes: 0, pct: '0.00' })
+    let initialHud = { health: 'UNINITIALIZED', bytes: 0, pct: '0.00' }
+    try {
+        if (ste?.hunt) {
+            const res: any = await ste.hunt(ActOlm.SWEEP_STORAGE_QUOTAS, {})
+            const rep = res?.asbBit?.dat
+            if (rep) {
+                initialHud = {
+                    health: rep.status || 'HEALTHY',
+                    bytes: rep.totalVaultBytes ?? 0,
+                    pct: String(rep.percentageUsed ?? '0.00'),
+                }
+            }
+        }
+    } catch {}
+    await renderHud(initialHud)
 
     await updateMenu(cpy, bal, ste)
 
